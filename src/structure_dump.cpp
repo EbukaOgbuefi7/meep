@@ -138,6 +138,18 @@ void structure::dump_chunk_layout(const char *filename) {
     size_t nums_start = 0;
     file.write_chunk(1, &nums_start, &sz, nums);
   }
+
+  // Data that is dumped to a single file is ordered by process, so loading it again
+  // requires that every chunk belongs to the same process as before.
+  size_t owners_sz = num_chunks, num_processes_sz = 1, start = 0;
+  std::vector<size_t> owners(num_chunks);
+  for (int i = 0; i < num_chunks; ++i)
+    owners[i] = chunks[i]->n_proc();
+  size_t num_processes = count_processors();
+  file.create_data("gv_owners", 1, &owners_sz);
+  if (am_master()) file.write_chunk(1, &start, &owners_sz, owners.data());
+  file.create_data("num_processes", 1, &num_processes_sz);
+  if (am_master()) file.write_chunk(1, &start, &num_processes_sz, &num_processes);
   delete[] origins;
   delete[] nums;
 }
@@ -588,6 +600,29 @@ void structure::load_chunk_layout(const char *filename, boundary_region &br) {
   file.prevent_deadlock();
   broadcast(0, nums, sz);
 
+  // Use the same owners as the dumped layout.  This is not possible if the number of processes
+  // is different or if the file was written by an older version of Meep, which did not store them.
+  std::vector<size_t> owners(num_chunks);
+  for (int i = 0; i < num_chunks; ++i)
+    owners[i] = i * count_processors() / num_chunks;
+  if (file.dataset_exists("gv_owners") && file.dataset_exists("num_processes")) {
+    int rank;
+    size_t owners_dims, num_processes_dims, start = 0, num_processes = 0;
+    file.read_size("num_processes", &rank, &num_processes_dims, 1);
+    if (rank != 1 || num_processes_dims != 1) meep::abort("chunk mismatch in structure::load");
+    if (am_master()) file.read_chunk(1, &start, &num_processes_dims, &num_processes);
+    file.prevent_deadlock();
+    broadcast(0, &num_processes, 1);
+    if (num_processes == size_t(count_processors())) {
+      file.read_size("gv_owners", &rank, &owners_dims, 1);
+      if (rank != 1 || owners_dims != size_t(num_chunks))
+        meep::abort("chunk mismatch in structure::load");
+      if (am_master()) file.read_chunk(1, &start, &owners_dims, owners.data());
+      file.prevent_deadlock();
+      broadcast(0, owners.data(), num_chunks);
+    }
+  }
+
   std::vector<grid_volume> gvs;
   std::vector<int> ids;
   // Populate a vector with the new grid_volumes
@@ -601,7 +636,7 @@ void structure::load_chunk_layout(const char *filename, boundary_region &br) {
     }
     new_gv.set_origin(new_origin);
     gvs.push_back(new_gv);
-    ids.push_back(i * count_processors() / num_chunks);
+    ids.push_back(owners[i]);
   }
 
   load_chunk_layout(gvs, ids, br);
